@@ -54,6 +54,7 @@ const IDLE_ANIM_NAP_MS = 60 * 1000;        // Nap (Zzz) after 60s of idle
 const DRAG_THRESHOLD_PX = 4;
 
 const PANEL_TITLES = {
+  assistant: 'AI Assistant',
   timer: 'Focus & Audio',
   shapes: 'Shapes & Props',
   expression: 'Moods & Treats',
@@ -62,6 +63,7 @@ const PANEL_TITLES = {
 };
 
 const PANEL_SUBHEADER_ACTIONS = {
+  assistant: 'Clear chat',
   timer: 'Reset',
   shapes: 'Default',
   expression: 'Default',
@@ -97,6 +99,12 @@ const state = {
   tempExpressionTimer: null,
   blushTimer: null,
   treatTimer: null,
+  ai: {
+    running: false,
+    connected: false,
+    models: [],
+    thinkingEl: null,
+  },
 
   // Head-pat detection
   headPat: {
@@ -193,12 +201,33 @@ const dom = {
   panelCloseBtn: document.getElementById('panel-close-btn'),
   footerPills: document.querySelectorAll('.footer-pill[data-footer-panel]'),
   tabPanels: {
+    assistant: document.getElementById('tab-assistant'),
     timer: document.getElementById('tab-timer'),
     shapes: document.getElementById('tab-shapes'),
     expression: document.getElementById('tab-expression'),
     task: document.getElementById('tab-task'),
     customize: document.getElementById('tab-customize'),
   },
+
+  // AI Assistant Elements
+  aiStatusDot: document.getElementById('ai-status-dot'),
+  aiModelSelect: document.getElementById('ai-model-select'),
+  aiRefreshModelsBtn: document.getElementById('ai-refresh-models-btn'),
+  aiPickDirInlineBtn: document.getElementById('ai-pick-dir-inline-btn'),
+  aiWorkdirText: document.getElementById('ai-workdir-text'),
+  aiChatFeed: document.getElementById('ai-chat-feed'),
+  aiEmptyState: document.getElementById('ai-empty-state'),
+  aiQuickChips: document.querySelectorAll('.ai-quick-chip'),
+  aiTaskInput: document.getElementById('ai-task-input'),
+  aiSendBtn: document.getElementById('ai-send-btn'),
+  aiStopBtn: document.getElementById('ai-stop-btn'),
+  aiEnabledToggle: document.getElementById('ai-enabled-toggle'),
+  aiSpeakToggle: document.getElementById('ai-speak-toggle'),
+  aiUrlInput: document.getElementById('ai-url-input'),
+  aiModelInput: document.getElementById('ai-model-input'),
+  aiSettingsRefreshBtn: document.getElementById('ai-settings-refresh-btn'),
+  aiWorkdirInput: document.getElementById('ai-workdir-input'),
+  aiPickDirBtn: document.getElementById('ai-pick-dir-btn'),
 
   // Timer / Pomodoro / Alarm / Ambient Elements
   modePills: document.querySelectorAll('.mode-pill[data-timer-mode]'),
@@ -846,6 +875,9 @@ function applySettingsToUI(settings) {
   dom.stickyTaskInput.value = taskText;
   dom.taskBubbleText.textContent = `📌 ${taskText}`;
   dom.taskBubble.classList.toggle('hidden', !taskText);
+
+  // Sync AI Assistant settings
+  syncAiSettingsToUI(settings.ai);
 
   // Sync Stroll Mode
   syncStrollMode(Boolean(strollMode));
@@ -1885,14 +1917,31 @@ function toggleVoiceActivation(enable) {
   }
 }
 
+function extractSpokenTask(rawText, mascotName = 'Otto') {
+  const cleaned = String(rawText || '').trim();
+  if (!cleaned) return '';
+  const escapedName = mascotName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const stripped = cleaned
+    .replace(new RegExp(`^(?:hey|hi|hello|yo|ok|okay)?\\s*${escapedName}[,\\s]*`, 'i'), '')
+    .replace(/^(?:hey|hi|hello|bello|yo|sup|buddy|minion)[,\s]*/i, '')
+    .trim();
+
+  const words = stripped.split(/\s+/).filter(Boolean);
+  if (words.length >= 2 || stripped.length >= 10) {
+    return stripped;
+  }
+  return '';
+}
+
 /**
- * Handles the name-call response when user presses Alt+O.
- * The mascot responds with a random Minion phrase.
+ * Handles the name-call response when user presses Alt+O or uses voice activation.
+ * Routes substantive spoken tasks to the AI assistant, or replies with a Minion greeting.
  */
 function handleNameCallResponse(payload) {
   console.log('[VOICE] handleNameCallResponse called!', payload);
   const name = (payload && payload.name) || 'Otto';
   const voiceEnabled = payload && payload.voiceEnabled !== false;
+  const spokenText = (payload && payload.text) || '';
   console.log('[VOICE] name:', name, 'voiceEnabled:', voiceEnabled);
 
   // Wake up if sleeping
@@ -1904,6 +1953,14 @@ function handleNameCallResponse(payload) {
 
   // Clear idle animations
   clearIdleAnimations();
+
+  // Route spoken task directly to AI Assistant if AI is enabled and a task was spoken
+  const aiEnabled = !state.settings || !state.settings.ai || state.settings.ai.enabled !== false;
+  const spokenTask = aiEnabled ? extractSpokenTask(spokenText, name) : '';
+  if (spokenTask) {
+    submitAiTask(spokenTask);
+    return;
+  }
 
   // Pick a random response
   const response = MINION_RESPONSES[Math.floor(Math.random() * MINION_RESPONSES.length)];
@@ -2400,7 +2457,9 @@ function setupMascotDragClickAndDropPocket() {
   if (dom.panelSubheaderAction) {
     dom.panelSubheaderAction.addEventListener('click', () => {
       const active = state.activePanel;
-      if (active === 'task') {
+      if (active === 'assistant') {
+        clearAssistantChat();
+      } else if (active === 'task') {
         updateSettings({ pocketItems: [], stickyTask: { text: '', done: false } });
       } else if (active === 'timer') {
         cancelTimer();
@@ -3000,6 +3059,508 @@ function setupCustomizationAndFeatures() {
 }
 
 /* ==========================================================================
+   11b. Local AI Assistant (Ollama) UI, Approvals & Mascot Tool Execution
+   ========================================================================== */
+
+function syncAiSettingsToUI(aiCfg = {}) {
+  const cfg = aiCfg || {};
+  const enabled = cfg.enabled !== false;
+  const url = cfg.ollamaUrl || 'http://127.0.0.1:11434';
+  const model = cfg.model || 'qwen2.5:7b';
+  const workdir = cfg.workingDir || '';
+
+  if (dom.aiEnabledToggle) dom.aiEnabledToggle.checked = enabled;
+  if (dom.aiSpeakToggle) dom.aiSpeakToggle.checked = Boolean(cfg.speakResponses);
+  if (dom.aiUrlInput) dom.aiUrlInput.value = url;
+  if (dom.aiModelInput) dom.aiModelInput.value = model;
+  if (dom.aiWorkdirInput) dom.aiWorkdirInput.value = workdir;
+  if (dom.aiWorkdirText) {
+    dom.aiWorkdirText.textContent = workdir || 'Default workspace';
+  }
+
+  if (dom.aiModelSelect) {
+    const hasOption = Array.from(dom.aiModelSelect.options).some((opt) => opt.value === model);
+    if (!hasOption && model) {
+      const opt = document.createElement('option');
+      opt.value = model;
+      opt.textContent = model;
+      dom.aiModelSelect.appendChild(opt);
+    }
+    dom.aiModelSelect.value = model;
+  }
+}
+
+function appendAiFeedNode(node) {
+  if (!dom.aiChatFeed) return node;
+  if (dom.aiEmptyState) {
+    dom.aiEmptyState.classList.add('hidden');
+  }
+  dom.aiChatFeed.appendChild(node);
+  dom.aiChatFeed.scrollTop = dom.aiChatFeed.scrollHeight;
+  return node;
+}
+
+function clearAiThinkingNode() {
+  if (state.ai.thinkingEl) {
+    state.ai.thinkingEl.remove();
+    state.ai.thinkingEl = null;
+  }
+}
+
+function setAiThinkingNode(text) {
+  if (!state.ai.thinkingEl) {
+    const div = document.createElement('div');
+    div.className = 'ai-msg thinking';
+    state.ai.thinkingEl = appendAiFeedNode(div);
+  }
+  state.ai.thinkingEl.textContent = text;
+  if (dom.aiChatFeed) {
+    dom.aiChatFeed.scrollTop = dom.aiChatFeed.scrollHeight;
+  }
+}
+
+function appendAiMessage(role, text) {
+  const div = document.createElement('div');
+  div.className = `ai-msg ${role}`;
+  div.textContent = text;
+  return appendAiFeedNode(div);
+}
+
+function appendAiToolPill(text, statusClass = '') {
+  const div = document.createElement('div');
+  div.className = `ai-tool-pill ${statusClass}`.trim();
+  div.textContent = text;
+  return appendAiFeedNode(div);
+}
+
+function setAiRunningState(isRunning) {
+  state.ai.running = isRunning;
+  if (dom.aiSendBtn) dom.aiSendBtn.classList.toggle('hidden', isRunning);
+  if (dom.aiStopBtn) dom.aiStopBtn.classList.toggle('hidden', !isRunning);
+  if (dom.aiTaskInput) dom.aiTaskInput.disabled = isRunning;
+}
+
+async function clearAssistantChat() {
+  clearAiThinkingNode();
+  setAiRunningState(false);
+  if (window.mascotAPI.aiResetChat) {
+    await window.mascotAPI.aiResetChat();
+  }
+  if (dom.aiChatFeed) {
+    const children = Array.from(dom.aiChatFeed.children);
+    for (const child of children) {
+      if (child !== dom.aiEmptyState) {
+        child.remove();
+      }
+    }
+  }
+  if (dom.aiEmptyState) {
+    dom.aiEmptyState.classList.remove('hidden');
+  }
+}
+
+async function refreshOllamaModels(customUrl) {
+  if (!window.mascotAPI.aiListModels) return;
+  const url =
+    customUrl ||
+    (state.settings && state.settings.ai && state.settings.ai.ollamaUrl) ||
+    'http://127.0.0.1:11434';
+
+  const res = await window.mascotAPI.aiListModels(url);
+  state.ai.connected = Boolean(res && res.ok);
+  state.ai.models = (res && Array.isArray(res.models) && res.models) || [];
+
+  if (dom.aiStatusDot) {
+    dom.aiStatusDot.classList.toggle('online', state.ai.connected);
+    dom.aiStatusDot.classList.toggle('offline', !state.ai.connected);
+    dom.aiStatusDot.title = state.ai.connected
+      ? `Connected to Ollama (${state.ai.models.length} model${state.ai.models.length === 1 ? '' : 's'})`
+      : `Ollama offline: ${(res && res.error) || 'not reachable'}`;
+  }
+
+  if (dom.aiModelSelect) {
+    const configuredModel =
+      (state.settings && state.settings.ai && state.settings.ai.model) || 'qwen2.5:7b';
+    dom.aiModelSelect.innerHTML = '';
+
+    const uniqueModels = [...new Set([...state.ai.models])];
+    if (uniqueModels.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = configuredModel;
+      opt.textContent = configuredModel;
+      dom.aiModelSelect.appendChild(opt);
+    } else {
+      for (const m of uniqueModels) {
+        const opt = document.createElement('option');
+        opt.value = m;
+        opt.textContent = m;
+        dom.aiModelSelect.appendChild(opt);
+      }
+      if (!uniqueModels.includes(configuredModel)) {
+        // Auto-pick first available installed model when default isn't pulled
+        const opt = document.createElement('option');
+        opt.value = configuredModel;
+        opt.textContent = `${configuredModel} (not pulled)`;
+        dom.aiModelSelect.appendChild(opt);
+      }
+    }
+    dom.aiModelSelect.value = configuredModel;
+  }
+
+  return res;
+}
+
+function renderAiApprovalCard(preview) {
+  if (!state.isRingOpen) {
+    toggleRingMenu(true);
+  }
+  if (!state.isPanelOpen || state.activePanel !== 'assistant') {
+    openDetailPanel('assistant', true);
+  }
+
+  clearAiThinkingNode();
+
+  const card = document.createElement('div');
+  card.className = 'ai-approval-card';
+
+  const head = document.createElement('div');
+  head.className = 'ai-approval-head';
+
+  const title = document.createElement('span');
+  title.className = 'ai-approval-title';
+  title.textContent = `Confirm: ${preview.title || preview.toolName}`;
+
+  const risk = document.createElement('span');
+  risk.className = `ai-risk-badge ${preview.risk === 'high' ? 'high' : ''}`.trim();
+  risk.textContent = preview.risk || 'medium';
+
+  head.appendChild(title);
+  head.appendChild(risk);
+
+  const detail = document.createElement('pre');
+  detail.className = 'ai-approval-detail';
+  detail.textContent = preview.detail || JSON.stringify(preview.arguments || {}, null, 2);
+
+  const actions = document.createElement('div');
+  actions.className = 'ai-approval-actions';
+
+  const approveBtn = document.createElement('button');
+  approveBtn.type = 'button';
+  approveBtn.className = 'action-btn primary';
+  approveBtn.textContent = '✓ Approve';
+
+  const denyBtn = document.createElement('button');
+  denyBtn.type = 'button';
+  denyBtn.className = 'action-btn subtle';
+  denyBtn.textContent = '✕ Deny';
+
+  const settle = async (approved) => {
+    approveBtn.disabled = true;
+    denyBtn.disabled = true;
+    actions.innerHTML = '';
+    const statusLabel = document.createElement('span');
+    statusLabel.className = 'ai-empty-sub';
+    statusLabel.textContent = approved ? '✓ Approved by you' : '✕ Denied by you';
+    actions.appendChild(statusLabel);
+    await window.mascotAPI.aiRespondAction(preview.id, approved);
+  };
+
+  approveBtn.addEventListener('click', () => settle(true));
+  denyBtn.addEventListener('click', () => settle(false));
+
+  actions.appendChild(approveBtn);
+  actions.appendChild(denyBtn);
+
+  card.appendChild(head);
+  card.appendChild(detail);
+  card.appendChild(actions);
+
+  appendAiFeedNode(card);
+}
+
+async function executeMascotToolCall(toolName, args = {}) {
+  switch (toolName) {
+    case 'control_timer': {
+      const action = args.action || 'start';
+      if (args.mode && ['pomodoro', 'countdown', 'alarm'].includes(args.mode)) {
+        state.timer.mode = args.mode;
+      }
+      if (typeof args.minutes === 'number' && args.minutes > 0) {
+        const mins = Math.max(1, Math.min(240, Math.round(args.minutes)));
+        if (state.timer.mode === 'pomodoro') {
+          await updateSettings({ pomodoro: { focusMinutes: mins } });
+        } else {
+          dom.customMinutesInput.value = String(mins);
+          setTimerDurationMinutes(mins);
+        }
+      }
+      if (args.alarm_time && dom.alarmTimeInput) {
+        dom.alarmTimeInput.value = String(args.alarm_time);
+      }
+      if (args.alarm_label && dom.alarmLabelInput) {
+        dom.alarmLabelInput.value = String(args.alarm_label);
+      }
+
+      if (action === 'start') startTimer();
+      else if (action === 'pause') pauseTimer();
+      else if (action === 'resume') resumeTimer();
+      else if (action === 'reset') cancelTimer();
+      else renderTimerUI();
+
+      return {
+        ok: true,
+        mode: state.timer.mode,
+        status: state.timer.status,
+        remainingSec: state.timer.remainingSec,
+      };
+    }
+
+    case 'set_mascot_appearance': {
+      const patch = {};
+      if (args.shape) patch.shape = args.shape;
+      if (args.accessory) patch.accessory = args.accessory;
+      if (args.expression) patch.expression = args.expression;
+      if (args.size) patch.size = args.size;
+      if (args.ambient_sound) {
+        patch.ambientSound = args.ambient_sound;
+        setAmbientAudioMode(args.ambient_sound);
+      }
+      if (Object.keys(patch).length > 0) {
+        await updateSettings(patch);
+      }
+      return { ok: true, applied: patch };
+    }
+
+    case 'manage_task_and_pocket': {
+      const action = args.action;
+      if (action === 'set_goal') {
+        const txt = String(args.text || '').trim().slice(0, 50);
+        await updateSettings({ stickyTask: { text: txt, done: false } });
+        return { ok: true, goal: txt };
+      }
+      if (action === 'complete_goal') {
+        dom.taskCompleteBtn.click();
+        return { ok: true, completed: true };
+      }
+      if (action === 'clear_goal') {
+        await updateSettings({ stickyTask: { text: '', done: false } });
+        return { ok: true, cleared: true };
+      }
+      if (action === 'add_pocket') {
+        await addPocketSnippet(String(args.text || ''));
+        return { ok: true, added: String(args.text || '') };
+      }
+      if (action === 'clear_pocket') {
+        await updateSettings({ pocketItems: [] });
+        return { ok: true, clearedPocket: true };
+      }
+      return { ok: false, error: `Unknown action: ${action}` };
+    }
+
+    default:
+      return { ok: false, error: `Unknown mascot tool: ${toolName}` };
+  }
+}
+
+async function submitAiTask(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text || state.ai.running) return;
+
+  if (!state.isRingOpen) {
+    toggleRingMenu(true);
+  }
+  if (!state.isPanelOpen || state.activePanel !== 'assistant') {
+    openDetailPanel('assistant', true);
+  }
+
+  if (dom.aiTaskInput && dom.aiTaskInput.value.trim() === text) {
+    dom.aiTaskInput.value = '';
+  }
+
+  appendAiMessage('user', text);
+  setAiRunningState(true);
+  setAiThinkingNode('Connecting to Ollama...');
+
+  try {
+    const res = await window.mascotAPI.aiRunTask({
+      text,
+      context: { timerStatus: state.timer.status },
+    });
+
+    clearAiThinkingNode();
+    if (!res || !res.ok) {
+      appendAiMessage('error', (res && res.error) || 'Failed to complete task.');
+      triggerTemporaryExpression('sad', 2200, false);
+    } else {
+      triggerTemporaryExpression('happy', 2200, true);
+      if (
+        res.reply &&
+        state.settings &&
+        state.settings.ai &&
+        state.settings.ai.speakResponses
+      ) {
+        speakMinion(res.reply.slice(0, 180));
+      }
+    }
+  } catch (err) {
+    clearAiThinkingNode();
+    appendAiMessage('error', err.message || 'Unexpected AI error');
+  } finally {
+    setAiRunningState(false);
+  }
+}
+
+function setupAiAssistant() {
+  if (dom.aiSendBtn && dom.aiTaskInput) {
+    dom.aiSendBtn.addEventListener('click', () => {
+      submitAiTask(dom.aiTaskInput.value);
+    });
+
+    dom.aiTaskInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        submitAiTask(dom.aiTaskInput.value);
+      }
+    });
+  }
+
+  if (dom.aiStopBtn) {
+    dom.aiStopBtn.addEventListener('click', async () => {
+      if (window.mascotAPI.aiCancelTask) {
+        await window.mascotAPI.aiCancelTask();
+      }
+      clearAiThinkingNode();
+      setAiRunningState(false);
+      appendAiToolPill('⏹ Task stopped', 'denied');
+    });
+  }
+
+  if (dom.aiQuickChips) {
+    dom.aiQuickChips.forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const prompt = chip.dataset.prompt || chip.textContent;
+        submitAiTask(prompt);
+      });
+    });
+  }
+
+  if (dom.aiModelSelect) {
+    dom.aiModelSelect.addEventListener('change', () => {
+      updateSettings({ ai: { model: dom.aiModelSelect.value } });
+    });
+  }
+
+  if (dom.aiRefreshModelsBtn) {
+    dom.aiRefreshModelsBtn.addEventListener('click', () => refreshOllamaModels());
+  }
+
+  if (dom.aiPickDirInlineBtn) {
+    dom.aiPickDirInlineBtn.addEventListener('click', async () => {
+      if (!window.mascotAPI.aiPickWorkingDir) return;
+      const res = await window.mascotAPI.aiPickWorkingDir();
+      if (res && res.ok && res.settings) {
+        applySettingsToUI(res.settings);
+      }
+    });
+  }
+
+  if (dom.aiEnabledToggle) {
+    dom.aiEnabledToggle.addEventListener('change', () => {
+      updateSettings({ ai: { enabled: dom.aiEnabledToggle.checked } });
+    });
+  }
+
+  if (dom.aiSpeakToggle) {
+    dom.aiSpeakToggle.addEventListener('change', () => {
+      updateSettings({ ai: { speakResponses: dom.aiSpeakToggle.checked } });
+    });
+  }
+
+  if (dom.aiUrlInput) {
+    dom.aiUrlInput.addEventListener('change', async () => {
+      const nextUrl = dom.aiUrlInput.value.trim() || 'http://127.0.0.1:11434';
+      await updateSettings({ ai: { ollamaUrl: nextUrl } });
+      refreshOllamaModels(nextUrl);
+    });
+  }
+
+  if (dom.aiModelInput) {
+    dom.aiModelInput.addEventListener('change', () => {
+      const nextModel = dom.aiModelInput.value.trim() || 'qwen2.5:7b';
+      updateSettings({ ai: { model: nextModel } });
+    });
+  }
+
+  if (dom.aiSettingsRefreshBtn) {
+    dom.aiSettingsRefreshBtn.addEventListener('click', async () => {
+      const url = (dom.aiUrlInput && dom.aiUrlInput.value.trim()) || undefined;
+      const res = await refreshOllamaModels(url);
+      dom.aiSettingsRefreshBtn.textContent = res && res.ok ? 'OK ✓' : 'Offline';
+      setTimeout(() => {
+        if (dom.aiSettingsRefreshBtn) dom.aiSettingsRefreshBtn.textContent = 'Test';
+      }, 1800);
+    });
+  }
+
+  if (dom.aiWorkdirInput) {
+    dom.aiWorkdirInput.addEventListener('change', () => {
+      updateSettings({ ai: { workingDir: dom.aiWorkdirInput.value.trim() } });
+    });
+  }
+
+  if (dom.aiPickDirBtn) {
+    dom.aiPickDirBtn.addEventListener('click', async () => {
+      if (!window.mascotAPI.aiPickWorkingDir) return;
+      const res = await window.mascotAPI.aiPickWorkingDir();
+      if (res && res.ok && res.settings) {
+        applySettingsToUI(res.settings);
+      }
+    });
+  }
+
+  if (window.mascotAPI.onAiEvent) {
+    window.mascotAPI.onAiEvent((evt) => {
+      if (!evt) return;
+      if (evt.type === 'thinking') {
+        setAiThinkingNode(`Thinking (${evt.model || 'Ollama'}, step ${evt.step || 1})...`);
+      } else if (evt.type === 'executing') {
+        clearAiThinkingNode();
+        appendAiToolPill(`⚙ Running ${evt.toolName}...`);
+      } else if (evt.type === 'tool-result') {
+        const label = evt.approved
+          ? `${evt.result && evt.result.ok ? '✓' : '⚠'} ${evt.toolName}`
+          : `✕ Denied ${evt.toolName}`;
+        appendAiToolPill(label, evt.approved ? 'ok' : 'denied');
+      } else if (evt.type === 'reply') {
+        clearAiThinkingNode();
+        if (evt.content) {
+          appendAiMessage('assistant', evt.content);
+        }
+      }
+    });
+  }
+
+  if (window.mascotAPI.onAiPendingAction) {
+    window.mascotAPI.onAiPendingAction((preview) => {
+      renderAiApprovalCard(preview);
+    });
+  }
+
+  if (window.mascotAPI.onAiExecuteMascotTool) {
+    window.mascotAPI.onAiExecuteMascotTool(async ({ id, toolName, args }) => {
+      try {
+        const result = await executeMascotToolCall(toolName, args);
+        window.mascotAPI.aiSendMascotToolResult(id, result);
+      } catch (err) {
+        window.mascotAPI.aiSendMascotToolResult(id, { ok: false, error: err.message });
+      }
+    });
+  }
+
+  refreshOllamaModels();
+}
+
+/* ==========================================================================
    12. Bootstrap
    ========================================================================== */
 
@@ -3015,6 +3576,7 @@ async function init() {
   setupMascotDragClickAndDropPocket();
   setupTimerControls();
   setupCustomizationAndFeatures();
+  setupAiAssistant();
   renderTimerUI();
 
   window.mascotAPI.onCursorMove(handleGlobalCursorMove);

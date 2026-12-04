@@ -48,6 +48,50 @@
           <div id="xp-bar-fill" class="xp-bar-fill" style="width: 0%;"></div>
         </div>
 
+        <!-- PANEL 6: Local AI Assistant (Ollama) -->
+        <section id="tab-assistant" class="tab-panel hidden">
+          <div class="ai-status-bar">
+            <div class="ai-status-left">
+              <span id="ai-status-dot" class="ai-status-dot offline" title="Ollama connection status"></span>
+              <select id="ai-model-select" class="ai-model-select" title="Select Ollama model">
+                <option value="qwen2.5:7b">qwen2.5:7b</option>
+              </select>
+            </div>
+            <div class="ai-status-right">
+              <button id="ai-refresh-models-btn" class="ai-mini-btn" type="button" title="Refresh Ollama models">↻</button>
+              <button id="ai-pick-dir-inline-btn" class="ai-mini-btn" type="button" title="Choose working folder">📁</button>
+            </div>
+          </div>
+          <div id="ai-workdir-banner" class="ai-workdir-banner" title="Assistant working directory">
+            📁 <span id="ai-workdir-text">Default workspace</span>
+          </div>
+
+          <div id="ai-chat-feed" class="ai-chat-feed">
+            <div id="ai-empty-state" class="ai-empty-state">
+              <div class="ai-empty-title">Local AI Assistant (Ollama)</div>
+              <div class="ai-empty-sub">Give me a task. I'll ask before running any tool or command.</div>
+              <div class="ai-quick-chips">
+                <button class="chip-btn ai-quick-chip" type="button" data-prompt="Start a 25 minute focus timer and turn on lo-fi audio.">🎯 25m Focus + Lo-Fi</button>
+                <button class="chip-btn ai-quick-chip" type="button" data-prompt="List the files in my working directory and summarize what project this is.">📂 Inspect Workspace</button>
+                <button class="chip-btn ai-quick-chip" type="button" data-prompt="Set my pinned focus goal to Finish AI integration and switch mood to wink.">📌 Pin Goal &amp; Wink</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="ai-composer">
+            <textarea
+              id="ai-task-input"
+              class="focusable-input ai-task-input"
+              rows="2"
+              placeholder="Describe a task... (Enter to send, Shift+Enter newline)"
+            ></textarea>
+            <div class="ai-composer-actions">
+              <button id="ai-send-btn" class="action-btn primary ai-send-btn" type="button">Send</button>
+              <button id="ai-stop-btn" class="action-btn quit-full-btn ai-stop-btn hidden" type="button">Stop</button>
+            </div>
+          </div>
+        </section>
+
         <!-- PANEL 1: Focus / Pomodoro / Alarm / Ambient Sound (Node: Circle Timer) -->
         <section id="tab-timer" class="tab-panel active">
           <!-- Row 1: Mode & Timer Readout -->
@@ -545,11 +589,74 @@
             </div>
             <button id="settings-quit-btn" class="action-btn quit-full-btn">Quit Mascot Companion</button>
           </div>
+
+          <div class="card-section-row">
+            <div class="row-head">
+              <div class="app-squircle squircle-purple" aria-hidden="true">
+                <svg viewBox="0 0 32 32" width="32" height="32">
+                  <circle cx="16" cy="16" r="8" fill="rgba(255,255,255,0.88)" />
+                  <path d="M16 7V11M16 21V25M7 16H11M21 16H25" stroke="#9333EA" stroke-width="2.4" stroke-linecap="round" />
+                </svg>
+              </div>
+              <div class="row-copy">
+                <div class="row-title">AI Assistant (Ollama)</div>
+                <div class="row-subtitle">Local LLM endpoint, model &amp; workspace.</div>
+              </div>
+            </div>
+            <div class="field-row compact">
+              <label for="ai-enabled-toggle">Enable AI assistant</label>
+              <input id="ai-enabled-toggle" type="checkbox" checked />
+            </div>
+            <div class="field-row compact">
+              <label for="ai-speak-toggle">Speak replies (Minion TTS)</label>
+              <input id="ai-speak-toggle" type="checkbox" />
+            </div>
+            <div class="field-row">
+              <label for="ai-url-input">Ollama URL</label>
+              <input
+                id="ai-url-input"
+                class="focusable-input text-input"
+                type="text"
+                placeholder="http://127.0.0.1:11434"
+                style="max-width: 158px;"
+              />
+            </div>
+            <div class="field-row">
+              <label for="ai-model-input">Model</label>
+              <div class="slider-wrap">
+                <input
+                  id="ai-model-input"
+                  class="focusable-input text-input"
+                  type="text"
+                  placeholder="qwen2.5:7b"
+                  style="max-width: 118px;"
+                />
+                <button id="ai-settings-refresh-btn" class="chip-btn" type="button" title="Test Ollama connection &amp; load models">Test</button>
+              </div>
+            </div>
+            <div class="field-row">
+              <label for="ai-workdir-input">Workspace</label>
+              <div class="slider-wrap">
+                <input
+                  id="ai-workdir-input"
+                  class="focusable-input text-input"
+                  type="text"
+                  placeholder="(current dir)"
+                  style="max-width: 112px;"
+                />
+                <button id="ai-pick-dir-btn" class="chip-btn" type="button">Browse</button>
+              </div>
+            </div>
+          </div>
         </section>
       </div>
 
       <!-- Bottom Pastel Category Pills Dock (matches reference image) -->
       <div class="popup-footer-pills" role="tablist" aria-label="Submenu Categories">
+        <button class="footer-pill pill-indigo" data-footer-panel="assistant" type="button">
+          <span class="pill-badge">✦</span>
+          <span class="pill-text">AI</span>
+        </button>
         <button class="footer-pill pill-orange active" data-footer-panel="timer" type="button">
           <span class="pill-badge">5</span>
           <span class="pill-text">Focus</span>

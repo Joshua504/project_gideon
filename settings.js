@@ -24,7 +24,7 @@ const VALID_SHAPES = new Set([
 ]);
 
 const DEFAULT_SETTINGS = Object.freeze({
-  version: 11,
+  version: 12,
   windowPosition: null,
   mascotScreenPos: null,
   colors: {
@@ -73,6 +73,13 @@ const DEFAULT_SETTINGS = Object.freeze({
     treatsFed: 0,
   },
   pocketItems: [],
+  ai: {
+    enabled: true,
+    ollamaUrl: 'http://127.0.0.1:11434',
+    model: 'qwen2.5:7b',
+    workingDir: '',
+    speakResponses: false,
+  },
 });
 
 function getSettingsPath() {
@@ -125,6 +132,10 @@ function mergeWithDefaults(partial = {}) {
       ...DEFAULT_SETTINGS.stats,
       ...(partial.stats || {}),
     },
+    ai: {
+      ...DEFAULT_SETTINGS.ai,
+      ...(partial.ai || {}),
+    },
   };
 }
 
@@ -162,6 +173,10 @@ function saveSettings(currentSettings, patch = {}) {
     stats: {
       ...(currentSettings ? currentSettings.stats : {}),
       ...(patch.stats || {}),
+    },
+    ai: {
+      ...(currentSettings ? currentSettings.ai : {}),
+      ...(patch.ai || {}),
     },
   });
 

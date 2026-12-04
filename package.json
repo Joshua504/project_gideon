@@ -4,7 +4,9 @@
   "description": "A cute, blocky desktop mascot companion with cursor-following eyes, timer, and customization.",
   "main": "main.js",
   "scripts": {
-    "start": "bash start.sh"
+    "start": "bash start.sh",
+    "start:wayland": "bash start.sh --wayland",
+    "test": "node tests/ai_assistant.test.js"
   },
   "keywords": [
     "electron",

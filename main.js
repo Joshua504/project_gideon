@@ -8,12 +8,15 @@ const {
   clipboard,
   net,
   globalShortcut,
+  shell,
+  dialog,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { execFile, spawn } = require('child_process');
 const { loadSettings, saveSettings } = require('./settings');
+const { AssistantSession, listModels, DEFAULT_OLLAMA_URL, DEFAULT_MODEL } = require('./ai_assistant');
 
 const WINDOW_WIDTH = 500;
 const WINDOW_HEIGHT = 500;
@@ -34,6 +37,9 @@ let lastFocusedApp = { category: 'other', name: '' };
 let registeredShortcut = null;
 let voiceActivationProcess = null;
 let isIgnoringMouse = false;
+const assistantSession = new AssistantSession();
+const pendingAiApprovals = new Map();
+const pendingMascotToolCalls = new Map();
 
 let currentWinPos = { x: 0, y: 0 };
 let dragSession = {
@@ -57,14 +63,16 @@ const isWaylandSession =
   process.platform === 'linux' &&
   (process.env.XDG_SESSION_TYPE === 'wayland' || Boolean(process.env.WAYLAND_DISPLAY));
 
+const useWaylandOzone =
+  process.platform === 'linux' &&
+  (process.argv.includes('--wayland') || process.env.MASCOT_OZONE === 'wayland');
+
 if (process.platform === 'linux') {
   app.commandLine.appendSwitch('no-sandbox');
-  app.commandLine.appendSwitch('ozone-platform', 'x11');
-  app.commandLine.appendSwitch('enable-transparent-visuals');
-  app.commandLine.appendSwitch('log-level', '3');
-  app.commandLine.appendSwitch('disable-gpu-vsync');
-  app.commandLine.appendSwitch('disable-features', 'VaapiVideoDecode,VaapiVideoEncoder');
-  app.commandLine.appendSwitch('disable-gpu');
+  app.commandLine.appendSwitch('ozone-platform', useWaylandOzone ? 'wayland' : 'x11');
+  if (!useWaylandOzone) {
+    app.commandLine.appendSwitch('enable-transparent-visuals');
+  }
   app.commandLine.appendSwitch('enable-speech-dispatcher');
   app.commandLine.appendSwitch('enable-features', 'WebSpeechAPI');
 }
@@ -725,11 +733,30 @@ function createMainWindow() {
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
   mainWindow.once('ready-to-show', () => {
+    console.log('[MAIN] ready-to-show fired; bounds before show:', mainWindow.getBounds());
     mainWindow.showInactive();
     applyMascotScreenPosition(mascotState.screenX, mascotState.screenY);
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (!mainWindow.isVisible()) {
+          console.log('[MAIN] Window still not visible after showInactive(); calling show()');
+          mainWindow.show();
+        }
+        console.log('[MAIN] Window visible:', mainWindow.isVisible(), 'bounds:', mainWindow.getBounds());
+      }
+    }, 300);
+  });
+
+  mainWindow.webContents.on('did-fail-load', (_e, code, desc) => {
+    console.error('[MAIN] did-fail-load:', code, desc);
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_e, details) => {
+    console.error('[MAIN] render-process-gone:', details);
   });
 
   mainWindow.webContents.on('did-finish-load', () => {
+    console.log('[MAIN] did-finish-load fired');
     lastCursorPos = { x: null, y: null };
     mainWindow.webContents.send('window:mascot-layout', mascotState);
     if (registeredShortcut) {
@@ -746,6 +773,8 @@ function createMainWindow() {
     stopCursorPolling();
     stopGravityLoop();
     destroyWaylandSensorWindow();
+    clearPendingAiRequests();
+    assistantSession.cancel();
     if (statusPollTimer) {
       clearInterval(statusPollTimer);
       statusPollTimer = null;
@@ -1245,6 +1274,146 @@ function registerIpcHandlers() {
       return { success: false, error: err.message };
     }
   });
+
+  /* ========================================================================
+     Local AI Assistant (Ollama) IPC Handlers
+     ======================================================================== */
+  ipcMain.handle('ai:list-models', async (_event, payload = {}) => {
+    const url = payload.ollamaUrl || (settings && settings.ai && settings.ai.ollamaUrl) || DEFAULT_OLLAMA_URL;
+    return listModels(url);
+  });
+
+  ipcMain.handle('ai:pick-working-dir', async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };
+    const defaultPath =
+      (settings && settings.ai && settings.ai.workingDir) || os.homedir();
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select Assistant Working Folder',
+      defaultPath,
+      properties: ['openDirectory'],
+    });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+      return { ok: false, canceled: true };
+    }
+    const chosen = res.filePaths[0];
+    settings = saveSettings(settings, { ai: { workingDir: chosen } });
+    return { ok: true, path: chosen, settings };
+  });
+
+  ipcMain.handle('ai:respond-action', (_event, { id, approved }) => {
+    const entry = pendingAiApprovals.get(id);
+    if (!entry) return { ok: false, error: 'Action no longer pending' };
+    pendingAiApprovals.delete(id);
+    entry.resolve(Boolean(approved));
+    return { ok: true };
+  });
+
+  ipcMain.on('ai:mascot-tool-result', (_event, { id, result }) => {
+    const entry = pendingMascotToolCalls.get(id);
+    if (!entry) return;
+    clearTimeout(entry.timeoutId);
+    pendingMascotToolCalls.delete(id);
+    entry.resolve(result || { ok: true });
+  });
+
+  ipcMain.handle('ai:cancel-task', () => {
+    clearPendingAiRequests();
+    assistantSession.cancel();
+    return { ok: true };
+  });
+
+  ipcMain.handle('ai:reset-chat', () => {
+    clearPendingAiRequests();
+    assistantSession.reset();
+    return { ok: true };
+  });
+
+  ipcMain.handle('ai:run-task', async (_event, payload = {}) => {
+    const aiCfg = (settings && settings.ai) || {};
+    if (aiCfg.enabled === false) {
+      return { ok: false, error: 'AI Assistant is disabled in Preferences.' };
+    }
+
+    const userText = String(payload.text || '').trim();
+    const ollamaUrl = payload.ollamaUrl || aiCfg.ollamaUrl || DEFAULT_OLLAMA_URL;
+    const model = payload.model || aiCfg.model || DEFAULT_MODEL;
+    const workingDir =
+      (aiCfg.workingDir && fs.existsSync(aiCfg.workingDir) && aiCfg.workingDir) ||
+      process.cwd();
+
+    const context = {
+      mascotName: (settings && settings.mascotName) || 'Otto',
+      focusedApp: lastFocusedApp,
+      timerStatus: (payload.context && payload.context.timerStatus) || 'idle',
+      stickyGoal: (settings && settings.stickyTask && settings.stickyTask.text) || '',
+    };
+
+    try {
+      const result = await assistantSession.runTask({
+        userText,
+        ollamaUrl,
+        model,
+        workingDir,
+        context,
+        hostDeps: {
+          openExternal: (url) => shell.openExternal(url),
+          openPath: (targetPath) => shell.openPath(targetPath),
+          readClipboard: () => clipboard.readText() || '',
+          writeClipboard: (txt) => clipboard.writeText(String(txt || '')),
+        },
+        onEvent: (evt) => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('ai:event', evt);
+          }
+        },
+        requestApproval: (actionPreview) =>
+          new Promise((resolve) => {
+            if (!mainWindow || mainWindow.isDestroyed()) {
+              resolve(false);
+              return;
+            }
+            pendingAiApprovals.set(actionPreview.id, { resolve });
+            mainWindow.webContents.send('ai:pending-action', actionPreview);
+          }),
+        executeMascotTool: (toolName, args) =>
+          new Promise((resolve) => {
+            if (!mainWindow || mainWindow.isDestroyed()) {
+              resolve({ ok: false, error: 'Window unavailable' });
+              return;
+            }
+            const callId = `mtool_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+            const timeoutId = setTimeout(() => {
+              if (pendingMascotToolCalls.has(callId)) {
+                pendingMascotToolCalls.delete(callId);
+                resolve({ ok: false, error: 'Mascot tool execution timed out' });
+              }
+            }, 10000);
+            pendingMascotToolCalls.set(callId, { resolve, timeoutId });
+            mainWindow.webContents.send('ai:execute-mascot-tool', {
+              id: callId,
+              toolName,
+              args,
+            });
+          }),
+      });
+      return result;
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+}
+
+function clearPendingAiRequests() {
+  for (const [, entry] of pendingAiApprovals.entries()) {
+    entry.resolve(false);
+  }
+  pendingAiApprovals.clear();
+
+  for (const [, entry] of pendingMascotToolCalls.entries()) {
+    clearTimeout(entry.timeoutId);
+    entry.resolve({ ok: false, error: 'Task cancelled' });
+  }
+  pendingMascotToolCalls.clear();
 }
 
 /* ==========================================================================
@@ -1329,6 +1498,8 @@ app.whenReady().then(() => {
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
   stopVoiceActivation();
+  clearPendingAiRequests();
+  assistantSession.cancel();
 });
 
 app.on('window-all-closed', () => {

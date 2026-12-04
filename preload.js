@@ -106,4 +106,28 @@ contextBridge.exposeInMainWorld('mascotAPI', {
     ipcRenderer.on('voice:activation:status', listener);
     return () => ipcRenderer.removeListener('voice:activation:status', listener);
   },
+
+  // Local AI Assistant (Ollama)
+  aiListModels: (ollamaUrl) => ipcRenderer.invoke('ai:list-models', { ollamaUrl }),
+  aiRunTask: (payload) => ipcRenderer.invoke('ai:run-task', payload),
+  aiCancelTask: () => ipcRenderer.invoke('ai:cancel-task'),
+  aiResetChat: () => ipcRenderer.invoke('ai:reset-chat'),
+  aiRespondAction: (id, approved) => ipcRenderer.invoke('ai:respond-action', { id, approved }),
+  aiSendMascotToolResult: (id, result) => ipcRenderer.send('ai:mascot-tool-result', { id, result }),
+  aiPickWorkingDir: () => ipcRenderer.invoke('ai:pick-working-dir'),
+  onAiEvent: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('ai:event', listener);
+    return () => ipcRenderer.removeListener('ai:event', listener);
+  },
+  onAiPendingAction: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('ai:pending-action', listener);
+    return () => ipcRenderer.removeListener('ai:pending-action', listener);
+  },
+  onAiExecuteMascotTool: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('ai:execute-mascot-tool', listener);
+    return () => ipcRenderer.removeListener('ai:execute-mascot-tool', listener);
+  },
 });
